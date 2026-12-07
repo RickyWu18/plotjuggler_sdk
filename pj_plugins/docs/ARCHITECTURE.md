@@ -75,7 +75,9 @@ extension, can no longer emit objects.
      `PJ_borrowed_dialog_t`, `PJ_service_t`, `PJ_service_registry_t`,
      handle types, primitive-value unions, and the Widget array element
      types `PJ_widget_input_t` and `PJ_widget_value_t` (with the
-     `PJ_widget_input_flags_t` bit set carried in `PJ_widget_input_t::flags`).
+     `PJ_widget_input_flags_t` bit set carried in `PJ_widget_input_t::flags`),
+     and the view-action array element types `PJ_view_curve_t` and
+     `PJ_time_window_ns_t`.
      Layout permanent; any change is an ABI break. `PJ_error_t` has
      `extended` + `extended_kind` slots reserved as its one growth path — do
      not add further top-level fields. A struct that travels in an array
@@ -86,7 +88,8 @@ extension, can no longer emit objects.
      bits.
    - **ABI-APPENDABLE**: all `*_vtable_t` types, service-host vtables,
      `PJ_service_registry_vtable_t`, `PJ_dialog_host_info_t`,
-     `PJ_widget_build_info_t`, the
+     `PJ_widget_build_info_t`, `PJ_view_invocation_t`,
+     `PJ_view_description_t`, `PJ_view_visible_range_t`, the
      `pj.parser_functional.v2` extension and sink tables, and
      `pj.parser_route_claims.v1`. New fields or slots go at the tail; readers
      honor the caller-provided size, and vtable slots are read with

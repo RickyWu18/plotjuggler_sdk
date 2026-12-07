@@ -438,6 +438,15 @@ if (!status) {
 // schema and array are released here by their destructors.
 ```
 
+**A time window only (SDK 1.3.0):** `readSeries(field, PJ::sdk::TimeRange{t0_ns, t1_ns})`
+and the matching `readSeriesArrow` overload return only the samples whose
+absolute timestamp lies in the window. Both edges are inclusive, the host swaps
+reversed edges, and a default-constructed `TimeRange` (`INT64_MIN` ..
+`INT64_MAX`) is unbounded; `TimeRange::from(t0)` and `TimeRange::until(t1)`
+leave one side open. A window with no sample is success with zero rows. The
+slot is `read_series_range_arrow`; on an older host the call returns an error
+that says "older host", so check `supportsRangedRead()` before relying on it.
+
 **Bulk-write output:** pair `readSeries` / `readSeriesArrow` with `appendArrowStream`
 to round-trip data through a transform. Use the rvalue-ref overload:
 
@@ -529,6 +538,171 @@ if (!status) {
 > Check the returned `Expected`/`Status`. Degrade gracefully if you must support
 > pre-object-write hosts.
 
+## View actions (SDK 1.3.0)
+
+A toolbox can add entries to the context menu of the user's plots and curves.
+It declares each entry in its manifest (`view_actions`). The host shows the
+menu without calling the plugin. When the user chooses an entry, the host
+creates or raises the instance and calls `onViewAction(action_id, invocation)`.
+
+The user's click grants the clicked view, at the level the entry declares:
+
+| `access` | The plugin receives |
+|---|---|
+| `none` | The invocation snapshot only. `invocation.view` is 0. |
+| `read` | A view handle valid until the view closes, `plotViewHost()` (`pj.plot_view.v1`) and its events. |
+| `control` | `read`, plus `plotViewControlHost()` (`pj.plot_view_control.v1`). |
+
+A handle the host did not grant to this instance is rejected exactly like an
+unknown one. After the view closes, every call with its handle fails. A
+`shared` instance can hold several handles at once.
+
+### Declaring entries
+
+```json
+{
+  "id": "toolbox-plot-stats",
+  "name": "Plot Statistics",
+  "version": "1.0.0",
+  "min_sdk_required": "1.3.0",
+  "toolbox_menu": false,
+  "view_actions": [{
+    "id": "show_stats",
+    "label": "Show Data Statistics...",
+    "group": "analyze",
+    "targets": ["plot.timeseries"],
+    "when": ["has_curves"],
+    "access": "read",
+    "instance": "per_target",
+    "presentation": "floating",
+    "context": []
+  }]
+}
+```
+
+Keys of each `view_actions` entry:
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `id` | string, unique in the plugin | required | Passed to `onViewAction`. Keep it once released. |
+| `label` | string | required | Menu text. |
+| `icon` | inline SVG | none | Menu icon. |
+| `group` | `analyze`, `transform`, `annotate`, `export` | `analyze` | Menu section. The host orders sections and entries. |
+| `targets` | `plot.timeseries`, `plot.xy`, `curve.timeseries`, `curve.xy` | required | Where the entry appears. `curve.*` is a right-click on a curve or its legend item. |
+| `when` | `has_curves`, `has_visible_curves`, `has_numeric_curve`, `is_streaming`, `not_streaming` | `[]` | Conditions, combined with AND. The host evaluates them. |
+| `access` | `none`, `read`, `control` | `none` | See the table above. |
+| `instance` | `per_target`, `shared` | `shared` | `per_target`: one instance per (plugin, target), destroyed when the target closes. `shared`: the plugin's single instance. |
+| `presentation` | `inherit`, `floating`, `takeover`, `dock`, `tab` | `inherit` | How the host shows the instance. |
+| `context` | subset of `curve`, `curves`, `visible_range`, `cursor_time` | `["curves"]` | What the invocation snapshot carries. |
+
+Top-level `toolbox_menu` (bool, default `true`): `false` removes the plugin
+from the Toolbox menu. An older host ignores the key and cannot open the
+plugin otherwise, so a manifest that sets it to `false` declares
+`min_sdk_required` `1.3.0` or later.
+
+The SDK decoder (`PluginDescriptor::view_actions`) applies these rules:
+
+- an unknown `targets`, `when` or `context` value is ignored;
+- an entry whose targets are all unknown is left out;
+- an entry with an unknown `access`, `instance` or `presentation` is left out,
+  because the host cannot honour it;
+- an unknown `group` falls back to `analyze`;
+- a value of the wrong JSON type, a missing `id`, `label` or `targets`, or a
+  repeated `id` rejects the manifest.
+
+Each entry left out, and each fallback, adds a sentence to
+`PluginDescriptor::manifest_warnings`.
+
+### Handling an invocation
+
+`invocation` is an owned copy (`PJ::sdk::ViewInvocation`), so you can keep it:
+
+| Member | Filled when |
+|---|---|
+| `target` | Always: where the user clicked. |
+| `view` | Access `read` or `control`. |
+| `curve` | Context `curve` and the user clicked a curve. |
+| `curves` | Context `curves`: the view's curves at the click. |
+| `visible_range` | Context `visible_range`, time-series views: display-axis seconds. |
+| `curve_windows` | Context `visible_range` with `curves`: the same window in absolute nanoseconds for each curve, through that curve's own dataset offset. |
+| `cursor_time_s` | Context `cursor_time`: display-axis seconds. |
+
+Each `ViewCurve` carries the source handle, the topic, field and dataset names,
+`qualified_name` (`"dataset:topic/field"`, as `pj.data_processors.v1` accepts),
+`flags` (`hidden()`) and `color_argb`. When the series is in the scalar
+catalog, `field_handle` works with `readSeries`. An XY view reports each curve
+as two entries: its X series (`PJ_VIEW_CURVE_XY_X`) then its Y series
+(`PJ_VIEW_CURVE_XY_Y`).
+
+A statistics panel listens to the view and reads only the visible samples:
+
+```cpp
+PJ::Status PlotStats::onViewAction(std::string_view, const PJ::sdk::ViewInvocation& inv) {
+  if (auto status = listenToView(inv.view); !status) {
+    return status;
+  }
+  return refresh(inv.view);
+}
+
+void PlotStats::onViewEvents(PJ::sdk::ViewHandle view, PJ::sdk::ViewEvents events) {
+  if (events.contains(PJ::sdk::ViewEvent::kClosing)) {
+    return;  // the last call for this handle
+  }
+  (void)refresh(view);
+}
+
+PJ::Status PlotStats::refresh(PJ::sdk::ViewHandle view) {
+  auto curves = plotViewHost()->describe(view);
+  auto range = plotViewHost()->visibleRange(view);
+  if (!curves || !range) {
+    return PJ::unexpected(!curves ? curves.error() : range.error());
+  }
+  for (size_t i = 0; i < curves->curves.size(); ++i) {
+    auto series = toolboxHost().readSeries(curves->curves[i].field_handle, range->curve_windows[i]);
+    // ...
+  }
+  return PJ::okStatus();
+}
+```
+
+Events: `kCurvesChanged`, `kRangeChanged` (sent after the axis has settled),
+`kTimeOffsetChanged`, `kDataAppended` (only for topics the view draws),
+`kTitleChanged` and `kClosing`. Delivery is guaranteed. The host coalesces:
+one `onViewEvents` call per view per host tick carries every kind that
+happened. `kClosing` arrives alone and is the last call for the handle.
+
+An action with access `control` changes the view as one undo step:
+
+```cpp
+const auto* control = plotViewControlHost();
+if (auto status = control->beginEdit(inv.view); !status) {
+  return status;
+}
+for (const auto& curve : inv.curves) {
+  const std::string filtered = curve.field + "_filtered";
+  auto status = control->replaceCurve(inv.view, PJ::sdk::ViewSeriesRef::of(curve),
+                                      {curve.topic, filtered, curve.dataset});
+  // ...
+}
+return control->endEdit(inv.view);
+```
+
+`replaceCurve` keeps the curve's colour, style and marker visibility.
+`addCurve` resolves names like `pj.plot_tabs.v1`'s `add_curve`. Edits do not
+nest, and the host ends an edit still open when the view closes.
+
+### Host side
+
+A host serves both services with `PJ::PlotViewHostBridge`
+(`pj_plugins/host/plot_view_host_bridge.hpp`), one per toolbox instance. It
+fills the bridge's callbacks, registers `plotViewHost()` and
+`plotViewControlHost()`, and calls `grant(view, access)` on each click. The
+bridge rejects ungranted handles, pairs `begin_edit` / `end_edit`, coalesces
+events between `postEvents()` and `flushEvents()`, and sends `CLOSING` from
+`closeView()`. `ToolboxHandle::onViewAction(action_id, sdk::ViewInvocation)`
+builds the C invocation and calls the plugin; `supportsViewActions()` is false
+for a plugin built against an SDK before 1.3.0.
+
 ## Configuration Persistence
 
 Override `saveConfig()` / `loadConfig()` to support layout save/restore:
@@ -563,6 +737,8 @@ it without instantiating the plugin.
 | `description` | string | no | Short description of the plugin. |
 | `badge` | string | no | Short label (e.g. `"AI"`, at most 8 characters advised) a host may show next to objects the plugin creates (0.38.0). Absent: host policy (e.g. the plugin name). Read as `PluginDescriptor::badge`. |
 | `capabilities` | string[] | no | Declarative tags; a host ignores tags it does not know. `"custom_topics_editor"` (`kCustomTopicsEditorCapability`, 0.38.0) marks the editor of the host's Custom topics. Read with `PluginDescriptor::hasCapability`. |
+| `view_actions` | object[] | no | Context-menu entries on the user's views (1.3.0). See [View actions](#view-actions-sdk-130). Read as `PluginDescriptor::view_actions`. |
+| `toolbox_menu` | bool | no | `false` removes the plugin from the Toolbox menu (1.3.0); default `true`. Read as `PluginDescriptor::toolbox_menu`. |
 
 `min_sdk_required`, `suggested_sdk_version` (with a `floor_test`) and the
 deprecated `min_plotjuggler_version` are optional compatibility keys common to
@@ -603,8 +779,9 @@ The normative table is on `PJ_toolbox_vtable_t` in
 `pj_base/include/pj_base/toolbox_protocol.h`. In short:
 
 - Every plugin callback (`bind()`, `loadConfig()`, `saveConfig()`,
-  `getDialog()`, `onDataChanged()`, dialog events) runs on the GUI thread, one
-  at a time per instance. `onDataChanged()` is advisory.
+  `getDialog()`, `onDataChanged()`, `onViewAction()`, `onViewEvents()`, dialog
+  events) runs on the GUI thread, one at a time per instance.
+  `onDataChanged()` is advisory; `onViewEvents()` is not.
 - `toolboxHost()` (`pj.toolbox_write.v1`) is `[stream-thread]`: call it from
   any thread, typically your own worker, but one thread at a time per host
   object — serialize with your own mutex if you fan out.
@@ -648,14 +825,40 @@ The store captures `appendRecord` writes and counts `createDataSource` and
 `notifyDataChanged` calls. `flatRecords()` gives a flat (timestamp, name, value)
 view. `writtenRecords()` preserves nested rows of fields. `fieldMetadata(field)`
 and `topicMetadata(topic)` return the last document the toolbox set, as sent
-(the store does not apply the host's validation).
+(the store does not apply the host's validation). It serves the ranged read
+too and records each call in `rangedReads()`.
 See `pj_plugins/include/pj_plugins/testing/toolbox_test_store.hpp` for the full API.
+
+For view actions, add `PJ::testing::FakePlotViewHost`
+(`pj_plugins/testing/fake_plot_view_host.hpp`). It serves both view services
+through the real `PlotViewHostBridge`, applies and records control calls, and
+emits events:
+
+```cpp
+PJ::testing::FakePlotViewHost views;
+auto plot = views.addView({PJ::sdk::ViewKind::kTimeseries, "speed", curves},
+                          PJ::sdk::ViewVisibleRange{{0.0, 10.0}, windows});
+views.registerInto(registry);  // before handle.bind(registry.view())
+
+const auto& action = descriptor.view_actions[0];  // from PJ::inspectPluginDso
+ASSERT_TRUE(handle.onViewAction(
+    action.id, views.invocationFor(plot, action, PJ::sdk::ViewTarget::kPlotTimeseries)));
+views.emit(plot, {PJ::sdk::ViewEvent::kRangeChanged});
+views.close(plot);  // delivers kClosing
+EXPECT_EQ(views.controlCalls().size(), 0u);
+```
+
+`invocationFor()` grants the view at the entry's declared access and fills
+the declared context, as a host does on the click.
 
 ## Examples
 
 - `pj_plugins/examples/mock_toolbox.cpp` — minimal test fixture that exercises
   the full `ToolboxPluginBase` API surface: capabilities, config persistence,
-  host binding, and dialog context.
+  host binding, dialog context, and one view action per access level.
+- `pj_plugins/tests/view_actions_test.cpp` — the view-action manifest rules,
+  the bridge's grant, edit and event rules, the ranged read, and the mock
+  toolbox's view actions end to end.
 - `pj_plugins/tests/toolbox_plugin_test.cpp` — end-to-end host-side test
   using `PJ::testing::ToolboxTestStore` (in `pj_plugins/include/pj_plugins/testing/`)
   to drive a toolbox plugin through ingest, transform, and config scenarios.

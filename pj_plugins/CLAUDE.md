@@ -17,13 +17,15 @@ plugin-resolution policy belong to the application (`pj_runtime`,
   handles. `plugin_catalog` scans embedded manifests (`scanPluginDsos` /
   `inspectPluginDso`). `ParserClaimCatalog` and `ParserRouteResolver` handle
   parser claim admission and per-route resolution. Also contains
-  `ServiceRegistryBuilder`.
+  `ServiceRegistryBuilder` and `PlotViewHostBridge` (serves the view-action
+  services). `decodeManifest` also decodes a toolbox's `view_actions`.
 - `include/pj_plugins/sdk/` — SDK pieces that live here, not in `pj_base`:
   `MessageParserPluginBase`, ingest/timestamp/array policies, streaming source
   and dialog helpers, endpoint composition, parser trampolines, and the
   data-processor evaluation-report parser.
-- `include/pj_plugins/testing/` — `ToolboxTestStore` (fake Arrow host) and `DelegatedIngestFixture`
-  (toolbox/data-source hosts recording attachment, payload ownership, completion, Stop and discard).
+- `include/pj_plugins/testing/` — `ToolboxTestStore` (fake Arrow host), `FakePlotViewHost` (view-action
+  services through the real bridge) and `DelegatedIngestFixture` (toolbox/data-source hosts recording
+  attachment, payload ownership, completion, Stop and discard).
 - `dialog_protocol/` — **nested module** (own CMake): the Dialog C ABI, C++
   dialog SDK, and host dialog loader/handle. See `dialog_protocol/CLAUDE.md`.
 - `widget_protocol/` — **nested module** (own CMake): the Widget C ABI, C++
