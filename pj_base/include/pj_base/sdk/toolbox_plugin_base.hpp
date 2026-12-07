@@ -139,6 +139,8 @@ class ToolboxPluginBase {
   ///   - "pj.toolbox_write.v1"       → ToolboxHost          (mandatory)
   ///   - "pj.toolbox_runtime.v1"     → RuntimeHost          (mandatory)
   ///   - "pj.toolbox_object_read.v1" → ObjectReadHost       (optional)
+  ///   - "pj.plot_view.v1"           → PlotViewHost         (optional)
+  ///   - "pj.plot_view_control.v1"   → PlotViewControlHost  (optional)
   ///
   /// Override to acquire additional services or relax defaults.
   virtual Status bind(sdk::ServiceRegistry services);
@@ -169,6 +171,25 @@ class ToolboxPluginBase {
     return nullptr;
   }
 
+  /// The user chose the manifest view action @p action_id. @p invocation is an
+  /// owned copy; `invocation.view` is nonzero when the entry declared access
+  /// "read" or "control". Default fails: override it when the manifest
+  /// declares `view_actions`.
+  /// @since 1.3.0
+  virtual Status onViewAction(std::string_view action_id, const sdk::ViewInvocation& invocation) {
+    (void)invocation;
+    return unexpected(std::string("toolbox does not handle view action '") + std::string(action_id) + "'");
+  }
+
+  /// Events of a view this toolbox listens to (listenToView()), coalesced by
+  /// the host. ViewEvent::kClosing arrives alone and is the last call for
+  /// @p view. Default ignores them.
+  /// @since 1.3.0
+  virtual void onViewEvents(sdk::ViewHandle view, sdk::ViewEvents events) {
+    (void)view;
+    (void)events;
+  }
+
   template <typename CreateFn>
   static const PJ_toolbox_vtable_t* vtableWithCreate(CreateFn create_fn, const char* manifest) {
     PJ_ASSERT(manifest != nullptr && manifest[0] == '{', "manifest must be a JSON object");
@@ -188,6 +209,7 @@ class ToolboxPluginBase {
         trampoline_get_dialog,
         trampoline_on_data_changed,
         trampoline_get_plugin_extension,
+        trampoline_on_view_action,
     };
     return &vt;
   }
@@ -219,11 +241,44 @@ class ToolboxPluginBase {
     return runtime_host_view_.valid();
   }
 
+  /// Optional — nullptr when the host does not register `pj.plot_view.v1`.
+  /// @since 1.3.0
+  [[nodiscard]] const sdk::PlotViewHostView* plotViewHost() const {
+    return plot_view_host_view_.valid() ? &plot_view_host_view_ : nullptr;
+  }
+
+  /// Optional — nullptr when the host does not register `pj.plot_view_control.v1`.
+  /// @since 1.3.0
+  [[nodiscard]] const sdk::PlotViewControlHostView* plotViewControlHost() const {
+    return plot_view_control_host_view_.valid() ? &plot_view_control_host_view_ : nullptr;
+  }
+
+  /// Deliver @p view's events to onViewEvents(). Needs `pj.plot_view.v1` and a
+  /// handle granted to this instance.
+  /// @since 1.3.0
+  [[nodiscard]] Status listenToView(sdk::ViewHandle view) {
+    if (!plot_view_host_view_.valid()) {
+      return unexpected("host does not serve pj.plot_view.v1");
+    }
+    return plot_view_host_view_.setListener(view, PJ_view_listener_t{this, &trampoline_on_view_events});
+  }
+
+  /// Stop delivering @p view's events.
+  /// @since 1.3.0
+  [[nodiscard]] Status stopListeningToView(sdk::ViewHandle view) {
+    if (!plot_view_host_view_.valid()) {
+      return unexpected("host does not serve pj.plot_view.v1");
+    }
+    return plot_view_host_view_.clearListener(view);
+  }
+
  private:
   sdk::ServiceRegistry service_registry_{};
   sdk::ToolboxHostView toolbox_host_view_{PJ_toolbox_host_t{}};
   ToolboxRuntimeHostView runtime_host_view_{};
   sdk::ToolboxObjectReadHostView object_read_host_view_{};
+  sdk::PlotViewHostView plot_view_host_view_{};
+  sdk::PlotViewControlHostView plot_view_control_host_view_{};
   std::string config_buf_;
 
   static void storeError(PJ_error_t* out_error, int32_t code, std::string_view domain, std::string_view message) {
@@ -238,6 +293,9 @@ class ToolboxPluginBase {
   static PJ_borrowed_dialog_t trampoline_get_dialog(void* ctx) noexcept;
   static void trampoline_on_data_changed(void* ctx) noexcept;
   static const void* trampoline_get_plugin_extension(void* ctx, PJ_string_view_t id) noexcept;
+  static bool trampoline_on_view_action(
+      void* ctx, PJ_string_view_t action_id, const PJ_view_invocation_t* invocation, PJ_error_t* out_error) noexcept;
+  static void trampoline_on_view_events(void* user, PJ_view_handle_t view, uint32_t events) noexcept;
 };
 
 }  // namespace PJ

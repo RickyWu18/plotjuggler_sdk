@@ -111,4 +111,35 @@ const void* ToolboxPluginBase::trampoline_get_plugin_extension(void* ctx, PJ_str
   }
 }
 
+bool ToolboxPluginBase::trampoline_on_view_action(
+    void* ctx, PJ_string_view_t action_id, const PJ_view_invocation_t* invocation, PJ_error_t* out_error) noexcept {
+  auto* self = static_cast<ToolboxPluginBase*>(ctx);
+  try {
+    auto parsed = sdk::parseViewInvocation(invocation);
+    if (!parsed) {
+      self->storeError(out_error, PJ_ERROR_CODE_REJECTED, "plugin", "on_view_action: " + parsed.error());
+      return false;
+    }
+    auto status = self->onViewAction(sdk::toStringView(action_id), *parsed);
+    if (!status) {
+      self->storeError(out_error, 1, "plugin", std::move(status).error());
+      return false;
+    }
+    return true;
+  } catch (const std::exception& e) {
+    self->storeError(out_error, 1, "plugin", std::string("on_view_action threw: ") + e.what());
+    return false;
+  } catch (...) {
+    self->storeError(out_error, 1, "plugin", "unknown exception in on_view_action");
+    return false;
+  }
+}
+
+void ToolboxPluginBase::trampoline_on_view_events(void* user, PJ_view_handle_t view, uint32_t events) noexcept {
+  auto* self = static_cast<ToolboxPluginBase*>(user);
+  try {
+    self->onViewEvents(view, sdk::ViewEvents(events));
+  } catch (...) {}
+}
+
 }  // namespace PJ

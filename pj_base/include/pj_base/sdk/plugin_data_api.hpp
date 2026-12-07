@@ -12,6 +12,7 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1402,6 +1403,22 @@ class MaterializedSeriesView {
   ArrowArrayHolder array_;
 };
 
+/// An absolute time window in nanoseconds, both edges inclusive. The default
+/// is unbounded on both sides (INT64_MIN .. INT64_MAX).
+/// @since 1.3.0
+struct TimeRange {
+  int64_t t0_ns = std::numeric_limits<int64_t>::min();
+  int64_t t1_ns = std::numeric_limits<int64_t>::max();
+
+  [[nodiscard]] static constexpr TimeRange from(int64_t t0_ns) noexcept {
+    return TimeRange{t0_ns, std::numeric_limits<int64_t>::max()};
+  }
+  [[nodiscard]] static constexpr TimeRange until(int64_t t1_ns) noexcept {
+    return TimeRange{std::numeric_limits<int64_t>::min(), t1_ns};
+  }
+  bool operator==(const TimeRange&) const = default;
+};
+
 /// View over PJ_toolbox_host_t. Multi-source read+write + catalog.
 class ToolboxHostView {
  public:
@@ -1688,6 +1705,48 @@ class ToolboxHostView {
     ArrowSchemaHolder schema;
     ArrowArrayHolder array;
     auto status = readSeriesArrow(field, schema.out(), array.out());
+    if (!status) {
+      return unexpected(status.error());
+    }
+    return MaterializedSeriesView(std::move(schema), std::move(array));
+  }
+
+  /// Whether the host serves read_series_range_arrow.
+  /// @since 1.3.0
+  [[nodiscard]] bool supportsRangedRead() const noexcept {
+    return valid() && PJ_HAS_TAIL_SLOT(PJ_toolbox_host_vtable_t, host_.vtable, read_series_range_arrow);
+  }
+
+  /// readSeriesArrow() restricted to the samples in @p range (inclusive; an
+  /// unbounded side is INT64_MIN / INT64_MAX; the host swaps reversed edges).
+  /// Same ownership rule as readSeriesArrow().
+  /// @since 1.3.0
+  [[nodiscard]] Status readSeriesArrow(
+      FieldHandle field, TimeRange range, struct ArrowSchema* out_schema, struct ArrowArray* out_array) const {
+    if (!valid()) {
+      return unexpected("toolbox host is not bound");
+    }
+    if (out_schema == nullptr || out_array == nullptr) {
+      return unexpected("readSeriesArrow: out_schema and out_array must not be null");
+    }
+    if (!supportsRangedRead()) {
+      return unexpected("toolbox host does not support read_series_range_arrow (older host)");
+    }
+    PJ_error_t err{};
+    if (!host_.vtable->read_series_range_arrow(
+            host_.ctx, field, range.t0_ns, range.t1_ns, out_schema, out_array, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// readSeries() restricted to the samples in @p range. Fails on a host
+  /// without read_series_range_arrow (supportsRangedRead()).
+  /// @since 1.3.0
+  [[nodiscard]] Expected<MaterializedSeriesView> readSeries(FieldHandle field, TimeRange range) const {
+    ArrowSchemaHolder schema;
+    ArrowArrayHolder array;
+    auto status = readSeriesArrow(field, range, schema.out(), array.out());
     if (!status) {
       return unexpected(status.error());
     }
@@ -2645,6 +2704,459 @@ class PlotTabHostView {
     }
     return okStatus();
   }
+};
+
+// ---------------------------------------------------------------------------
+// View actions — C++ model of the PJ_view_* types and the two view services
+// (see "View actions" in plugin_data_api.h). @since 1.3.0
+// ---------------------------------------------------------------------------
+
+using ViewHandle = PJ_view_handle_t;
+
+inline bool operator==(ViewHandle a, ViewHandle b) {
+  return a.id == b.id;
+}
+
+inline bool operator!=(ViewHandle a, ViewHandle b) {
+  return !(a == b);
+}
+
+/// Where a view action was invoked; the manifest "targets" vocabulary.
+enum class ViewTarget : uint32_t {
+  kPlotTimeseries = PJ_VIEW_TARGET_PLOT_TIMESERIES,
+  kPlotXy = PJ_VIEW_TARGET_PLOT_XY,
+  kCurveTimeseries = PJ_VIEW_TARGET_CURVE_TIMESERIES,
+  kCurveXy = PJ_VIEW_TARGET_CURVE_XY,
+};
+
+enum class ViewKind : uint32_t {
+  kTimeseries = PJ_VIEW_KIND_TIMESERIES,
+  kXy = PJ_VIEW_KIND_XY,
+};
+
+/// One series drawn in a view (owned copy of PJ_view_curve_t).
+struct ViewCurve {
+  DataSourceHandle source{};
+  FieldHandle field_handle{};  ///< {0,0} when the series is not in the scalar catalog
+  std::string topic;
+  std::string field;
+  std::string dataset;         ///< source name, as ViewSeriesRef::dataset_source takes it
+  std::string qualified_name;  ///< "dataset:topic/field"
+  uint32_t flags = 0;          ///< PJ_VIEW_CURVE_* bits
+  uint32_t color_argb = 0;     ///< 0xAARRGGBB; 0 = unknown
+
+  [[nodiscard]] bool hidden() const noexcept {
+    return (flags & PJ_VIEW_CURVE_HIDDEN) != 0;
+  }
+  [[nodiscard]] bool hasFieldHandle() const noexcept {
+    return field_handle.topic.id != 0 || field_handle.id != 0;
+  }
+};
+
+/// A display-axis window in seconds (the numbers the plot X axis shows).
+struct DisplayRange {
+  double t0_s = 0.0;
+  double t1_s = 0.0;
+};
+
+/// What the host passed to on_view_action, copied out of the call: it stays
+/// valid after onViewAction() returns.
+struct ViewInvocation {
+  ViewTarget target = ViewTarget::kPlotTimeseries;
+  ViewHandle view{};                          ///< id 0 for access "none"
+  std::optional<ViewCurve> curve;             ///< context "curve", when a curve was clicked
+  std::vector<ViewCurve> curves;              ///< context "curves"
+  std::optional<DisplayRange> visible_range;  ///< context "visible_range", time-series views
+  std::vector<TimeRange> curve_windows;       ///< empty, or one per entry of `curves`
+  std::optional<double> cursor_time_s;        ///< context "cursor_time", display-axis seconds
+
+  [[nodiscard]] bool hasView() const noexcept {
+    return view.id != 0;
+  }
+};
+
+/// What PlotViewHostView::describe() returns.
+struct ViewDescription {
+  ViewKind kind = ViewKind::kTimeseries;
+  std::string title;
+  std::vector<ViewCurve> curves;
+};
+
+/// What PlotViewHostView::visibleRange() returns. `curve_windows` matches
+/// describe()'s curves entry for entry.
+struct ViewVisibleRange {
+  DisplayRange display;
+  std::vector<TimeRange> curve_windows;
+};
+
+enum class ViewEvent : uint32_t {
+  kCurvesChanged = PJ_VIEW_EVENT_CURVES_CHANGED,
+  kRangeChanged = PJ_VIEW_EVENT_RANGE_CHANGED,
+  kTimeOffsetChanged = PJ_VIEW_EVENT_TIME_OFFSET_CHANGED,
+  kDataAppended = PJ_VIEW_EVENT_DATA_APPENDED,
+  kTitleChanged = PJ_VIEW_EVENT_TITLE_CHANGED,
+  kClosing = PJ_VIEW_EVENT_CLOSING,
+};
+
+/// The coalesced event kinds of one listener call.
+class ViewEvents {
+ public:
+  constexpr ViewEvents() noexcept = default;
+  constexpr explicit ViewEvents(uint32_t bits) noexcept : bits_(bits) {}
+  constexpr ViewEvents(std::initializer_list<ViewEvent> events) noexcept {
+    for (auto event : events) {
+      bits_ |= static_cast<uint32_t>(event);
+    }
+  }
+
+  [[nodiscard]] constexpr bool contains(ViewEvent event) const noexcept {
+    return (bits_ & static_cast<uint32_t>(event)) != 0;
+  }
+  [[nodiscard]] constexpr bool empty() const noexcept {
+    return bits_ == 0;
+  }
+  [[nodiscard]] constexpr uint32_t bits() const noexcept {
+    return bits_;
+  }
+  constexpr bool operator==(const ViewEvents&) const noexcept = default;
+
+ private:
+  uint32_t bits_ = 0;
+};
+
+/// A series named by its parts, for the control service. Non-owning: the
+/// strings must outlive the call.
+struct ViewSeriesRef {
+  std::string_view topic;
+  std::string_view field;
+  std::string_view dataset_source;  ///< empty = the topic/field must be unique
+
+  /// Names the series of @p curve (borrows its strings).
+  [[nodiscard]] static ViewSeriesRef of(const ViewCurve& curve) noexcept {
+    return ViewSeriesRef{curve.topic, curve.field, curve.dataset};
+  }
+};
+
+namespace detail {
+
+[[nodiscard]] inline PJ_view_curve_t toAbiCurve(const ViewCurve& curve) noexcept {
+  PJ_view_curve_t raw{};
+  raw.source = curve.source;
+  raw.flags = curve.flags;
+  raw.field_handle = curve.field_handle;
+  raw.color_argb = curve.color_argb;
+  raw.topic = toAbiString(curve.topic);
+  raw.field = toAbiString(curve.field);
+  raw.dataset = toAbiString(curve.dataset);
+  raw.qualified_name = toAbiString(curve.qualified_name);
+  return raw;
+}
+
+[[nodiscard]] inline PJ_view_series_ref_t toAbiSeriesRef(const ViewSeriesRef& ref) noexcept {
+  return PJ_view_series_ref_t{toAbiString(ref.topic), toAbiString(ref.field), toAbiString(ref.dataset_source)};
+}
+
+[[nodiscard]] inline Expected<ViewCurve> parseViewCurve(const PJ_view_curve_t& raw) {
+  if (!validView(raw.topic) || !validView(raw.field) || !validView(raw.dataset) || !validView(raw.qualified_name)) {
+    return unexpected("view curve carries an invalid string view");
+  }
+  ViewCurve curve;
+  curve.source = raw.source;
+  curve.field_handle = raw.field_handle;
+  curve.topic = std::string(toStringView(raw.topic));
+  curve.field = std::string(toStringView(raw.field));
+  curve.dataset = std::string(toStringView(raw.dataset));
+  curve.qualified_name = std::string(toStringView(raw.qualified_name));
+  curve.flags = raw.flags;
+  curve.color_argb = raw.color_argb;
+  return curve;
+}
+
+[[nodiscard]] inline Expected<std::vector<ViewCurve>> parseViewCurves(const PJ_view_curve_t* raw, uint64_t count) {
+  if (count != 0 && (raw == nullptr || !fitsObject(count, sizeof(PJ_view_curve_t)))) {
+    return unexpected("view curve array is null or oversized for its count");
+  }
+  std::vector<ViewCurve> curves;
+  curves.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    auto curve = parseViewCurve(raw[i]);
+    if (!curve) {
+      return unexpected(std::move(curve).error());
+    }
+    curves.push_back(std::move(*curve));
+  }
+  return curves;
+}
+
+[[nodiscard]] inline Expected<std::vector<TimeRange>> parseTimeWindows(const PJ_time_window_ns_t* raw, uint64_t count) {
+  if (count != 0 && (raw == nullptr || !fitsObject(count, sizeof(PJ_time_window_ns_t)))) {
+    return unexpected("time window array is null or oversized for its count");
+  }
+  std::vector<TimeRange> windows;
+  windows.reserve(static_cast<size_t>(count));
+  for (uint64_t i = 0; i < count; ++i) {
+    windows.push_back(TimeRange{raw[i].t0_ns, raw[i].t1_ns});
+  }
+  return windows;
+}
+
+}  // namespace detail
+
+/// Every field PJ_view_invocation_t had in 1.3.0; a smaller struct_size is malformed.
+inline constexpr size_t kViewInvocationV1Size = offsetof(PJ_view_invocation_t, cursor_time_s) + sizeof(double);
+
+/// Parse the invocation a host passed to on_view_action into an owned copy.
+/// Fails on a malformed struct (null, undersized, an array that is null for
+/// its count, an invalid string view).
+[[nodiscard]] inline Expected<ViewInvocation> parseViewInvocation(const PJ_view_invocation_t* raw) {
+  if (raw == nullptr) {
+    return unexpected("view invocation is null");
+  }
+  if (raw->struct_size < kViewInvocationV1Size) {
+    return unexpected("view invocation is smaller than its 1.3.0 layout");
+  }
+  ViewInvocation inv;
+  switch (raw->target) {
+    case PJ_VIEW_TARGET_PLOT_TIMESERIES:
+    case PJ_VIEW_TARGET_PLOT_XY:
+    case PJ_VIEW_TARGET_CURVE_TIMESERIES:
+    case PJ_VIEW_TARGET_CURVE_XY:
+      inv.target = static_cast<ViewTarget>(raw->target);
+      break;
+    default:
+      return unexpected("view invocation names an unknown target");
+  }
+  inv.view = raw->view;
+  if (raw->curve != nullptr) {
+    auto curve = detail::parseViewCurve(*raw->curve);
+    if (!curve) {
+      return unexpected(std::move(curve).error());
+    }
+    inv.curve = std::move(*curve);
+  }
+  auto curves = detail::parseViewCurves(raw->curves, raw->curve_count);
+  if (!curves) {
+    return unexpected(std::move(curves).error());
+  }
+  inv.curves = std::move(*curves);
+  if (raw->has_visible_range) {
+    inv.visible_range = DisplayRange{raw->visible_t0_s, raw->visible_t1_s};
+  }
+  if (raw->curve_windows != nullptr) {
+    auto windows = detail::parseTimeWindows(raw->curve_windows, raw->curve_count);
+    if (!windows) {
+      return unexpected(std::move(windows).error());
+    }
+    inv.curve_windows = std::move(*windows);
+  }
+  if (raw->has_cursor_time) {
+    inv.cursor_time_s = raw->cursor_time_s;
+  }
+  return inv;
+}
+
+/// The C form of a ViewInvocation, for the side that calls on_view_action (a
+/// host, or a test). Owns the arrays and strings `get()` points into, so it is
+/// neither copyable nor movable. `curve_windows` must be empty or match
+/// `curves` in size.
+class ViewInvocationAbi {
+ public:
+  explicit ViewInvocationAbi(ViewInvocation invocation) : source_(std::move(invocation)) {
+    PJ_ASSERT(
+        source_.curve_windows.empty() || source_.curve_windows.size() == source_.curves.size(),
+        "curve_windows must be empty or match curves");
+    curves_.reserve(source_.curves.size());
+    for (const auto& curve : source_.curves) {
+      curves_.push_back(detail::toAbiCurve(curve));
+    }
+    windows_.reserve(source_.curve_windows.size());
+    for (const auto& window : source_.curve_windows) {
+      windows_.push_back(PJ_time_window_ns_t{window.t0_ns, window.t1_ns});
+    }
+    raw_.struct_size = sizeof(PJ_view_invocation_t);
+    raw_.target = static_cast<PJ_view_target_t>(source_.target);
+    raw_.view = source_.view;
+    if (source_.curve) {
+      clicked_ = detail::toAbiCurve(*source_.curve);
+      raw_.curve = &clicked_;
+    }
+    raw_.curves = curves_.empty() ? nullptr : curves_.data();
+    raw_.curve_count = curves_.size();
+    raw_.has_visible_range = source_.visible_range.has_value();
+    if (source_.visible_range) {
+      raw_.visible_t0_s = source_.visible_range->t0_s;
+      raw_.visible_t1_s = source_.visible_range->t1_s;
+    }
+    raw_.curve_windows = windows_.empty() ? nullptr : windows_.data();
+    raw_.has_cursor_time = source_.cursor_time_s.has_value();
+    raw_.cursor_time_s = source_.cursor_time_s.value_or(0.0);
+  }
+
+  ViewInvocationAbi(const ViewInvocationAbi&) = delete;
+  ViewInvocationAbi& operator=(const ViewInvocationAbi&) = delete;
+  ViewInvocationAbi(ViewInvocationAbi&&) = delete;
+  ViewInvocationAbi& operator=(ViewInvocationAbi&&) = delete;
+  ~ViewInvocationAbi() = default;
+
+  [[nodiscard]] const PJ_view_invocation_t* get() const noexcept {
+    return &raw_;
+  }
+
+ private:
+  ViewInvocation source_;
+  std::vector<PJ_view_curve_t> curves_;
+  std::vector<PJ_time_window_ns_t> windows_;
+  PJ_view_curve_t clicked_{};
+  PJ_view_invocation_t raw_{};
+};
+
+/// C++ wrapper around PJ_plot_view_host_t ("pj.plot_view.v1"): reads a user's
+/// view this plugin was granted with access "read" or "control". Results are
+/// owned copies. Empty-constructible; `valid()` tells whether the host exposed
+/// the service. All calls are main-thread.
+class PlotViewHostView {
+ public:
+  PlotViewHostView() = default;
+  explicit PlotViewHostView(PJ_plot_view_host_t host) : host_(host) {}
+
+  [[nodiscard]] bool valid() const noexcept {
+    return host_.vtable != nullptr && host_.ctx != nullptr;
+  }
+
+  /// Kind, title and curves of @p view, in draw order.
+  [[nodiscard]] Expected<ViewDescription> describe(ViewHandle view) const {
+    if (!valid() || host_.vtable->describe_view == nullptr) {
+      return unexpected("plot view host is not bound");
+    }
+    PJ_view_description_t raw{};
+    raw.struct_size = sizeof(PJ_view_description_t);
+    PJ_error_t err{};
+    if (!host_.vtable->describe_view(host_.ctx, view, &raw, &err)) {
+      return unexpected(errorToString(err));
+    }
+    if (!detail::validView(raw.title)) {
+      return unexpected("plot view host returned an invalid title");
+    }
+    auto curves = detail::parseViewCurves(raw.curves, raw.curve_count);
+    if (!curves) {
+      return unexpected(std::move(curves).error());
+    }
+    ViewDescription description;
+    description.kind = raw.kind == PJ_VIEW_KIND_XY ? ViewKind::kXy : ViewKind::kTimeseries;
+    description.title = std::string(toStringView(raw.title));
+    description.curves = std::move(*curves);
+    return description;
+  }
+
+  /// The visible X window in display-axis seconds, plus each curve's window in
+  /// absolute nanoseconds. Fails for an XY view.
+  [[nodiscard]] Expected<ViewVisibleRange> visibleRange(ViewHandle view) const {
+    if (!valid() || host_.vtable->get_view_visible_range == nullptr) {
+      return unexpected("plot view host is not bound");
+    }
+    PJ_view_visible_range_t raw{};
+    raw.struct_size = sizeof(PJ_view_visible_range_t);
+    PJ_error_t err{};
+    if (!host_.vtable->get_view_visible_range(host_.ctx, view, &raw, &err)) {
+      return unexpected(errorToString(err));
+    }
+    auto windows = detail::parseTimeWindows(raw.curve_windows, raw.curve_count);
+    if (!windows) {
+      return unexpected(std::move(windows).error());
+    }
+    return ViewVisibleRange{DisplayRange{raw.t0_s, raw.t1_s}, std::move(*windows)};
+  }
+
+  /// Register @p listener for @p view's events, replacing the previous one.
+  /// ToolboxPluginBase::listenToView() wraps this for toolboxes.
+  [[nodiscard]] Status setListener(ViewHandle view, PJ_view_listener_t listener) const {
+    if (!valid() || host_.vtable->set_view_listener == nullptr) {
+      return unexpected("plot view host is not bound");
+    }
+    PJ_error_t err{};
+    if (!host_.vtable->set_view_listener(host_.ctx, view, listener, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// Remove the listener of @p view.
+  [[nodiscard]] Status clearListener(ViewHandle view) const {
+    return setListener(view, PJ_view_listener_t{nullptr, nullptr});
+  }
+
+ private:
+  PJ_plot_view_host_t host_{};
+};
+
+/// C++ wrapper around PJ_plot_view_control_host_t ("pj.plot_view_control.v1"):
+/// changes a user's view this plugin was granted with access "control".
+/// Empty-constructible; `valid()` tells whether the host exposed the service.
+/// All calls are main-thread.
+class PlotViewControlHostView {
+ public:
+  PlotViewControlHostView() = default;
+  explicit PlotViewControlHostView(PJ_plot_view_control_host_t host) : host_(host) {}
+
+  [[nodiscard]] bool valid() const noexcept {
+    return host_.vtable != nullptr && host_.ctx != nullptr;
+  }
+
+  /// Add a curve (pj.plot_tabs.v1 add_curve name resolution). Adding a curve
+  /// already present is not an error.
+  [[nodiscard]] Status addCurve(ViewHandle view, const ViewSeriesRef& series) const {
+    if (!valid() || host_.vtable->add_view_curve == nullptr) {
+      return unexpected("plot view control host is not bound");
+    }
+    const auto raw = detail::toAbiSeriesRef(series);
+    PJ_error_t err{};
+    if (!host_.vtable->add_view_curve(host_.ctx, view, &raw, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// Replace a curve, keeping its colour, style and marker visibility.
+  [[nodiscard]] Status replaceCurve(
+      ViewHandle view, const ViewSeriesRef& old_series, const ViewSeriesRef& new_series) const {
+    if (!valid() || host_.vtable->replace_view_curve == nullptr) {
+      return unexpected("plot view control host is not bound");
+    }
+    const auto raw_old = detail::toAbiSeriesRef(old_series);
+    const auto raw_new = detail::toAbiSeriesRef(new_series);
+    PJ_error_t err{};
+    if (!host_.vtable->replace_view_curve(host_.ctx, view, &raw_old, &raw_new, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// Open an edit: every change until endEdit() is one undo step. Edits do not nest.
+  [[nodiscard]] Status beginEdit(ViewHandle view) const {
+    if (!valid() || host_.vtable->begin_view_edit == nullptr) {
+      return unexpected("plot view control host is not bound");
+    }
+    PJ_error_t err{};
+    if (!host_.vtable->begin_view_edit(host_.ctx, view, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// Close the edit opened by beginEdit().
+  [[nodiscard]] Status endEdit(ViewHandle view) const {
+    if (!valid() || host_.vtable->end_view_edit == nullptr) {
+      return unexpected("plot view control host is not bound");
+    }
+    PJ_error_t err{};
+    if (!host_.vtable->end_view_edit(host_.ctx, view, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+ private:
+  PJ_plot_view_control_host_t host_{};
 };
 
 // ---------------------------------------------------------------------------

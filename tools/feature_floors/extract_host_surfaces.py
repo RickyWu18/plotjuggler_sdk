@@ -65,6 +65,8 @@ HOST_SERVICE_IDS = {
     "pj.parser_write.v1",
     "pj.playback.v1",
     "pj.plot_tabs.v1",
+    "pj.plot_view.v1",
+    "pj.plot_view_control.v1",
     "pj.runtime.v1",
     "pj.settings.v1",
     "pj.source_object_write.v1",

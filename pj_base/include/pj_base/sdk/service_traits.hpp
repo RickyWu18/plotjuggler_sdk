@@ -219,6 +219,30 @@ struct PlotTabHostService {
   static_assert(detail::isValidServiceName(kName), "kName must match the pj naming rule");
 };
 
+/// "pj.plot_view.v1" — read a user's view a toolbox was granted through a view
+/// action with access "read" or "control". Hosts without plots do not register it.
+/// @since 1.3.0
+struct PlotViewHostService {
+  static constexpr const char* kName = PJ_PLOT_VIEW_HOST_SERVICE_V1;
+  static constexpr uint32_t kMinVersion = 1;
+  using Raw = PJ_plot_view_host_t;
+  using Vtable = PJ_plot_view_host_vtable_t;
+  using View = PlotViewHostView;
+  static_assert(detail::isValidServiceName(kName), "kName must match the pj naming rule");
+};
+
+/// "pj.plot_view_control.v1" — change a user's view a toolbox was granted
+/// through a view action with access "control".
+/// @since 1.3.0
+struct PlotViewControlHostService {
+  static constexpr const char* kName = PJ_PLOT_VIEW_CONTROL_HOST_SERVICE_V1;
+  static constexpr uint32_t kMinVersion = 1;
+  using Raw = PJ_plot_view_control_host_t;
+  using Vtable = PJ_plot_view_control_host_vtable_t;
+  using View = PlotViewControlHostView;
+  static_assert(detail::isValidServiceName(kName), "kName must match the pj naming rule");
+};
+
 /// Optional QSettings-like key/value persistence exposed to any plugin family.
 /// Host-backed (QSettings in the GUI app, JSON in a headless host); keys are
 /// namespaced per plugin by the host.

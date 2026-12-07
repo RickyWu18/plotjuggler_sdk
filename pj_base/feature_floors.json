@@ -83,6 +83,27 @@
         "declaration": "PJ_toolbox_host_vtable_t::get_topic_metadata",
         "aliases": ["topicMetadata"]
       }
+    },
+    "1.3.0": {
+      "readSeriesRangeArrow": {
+        "declaration": "PJ_toolbox_host_vtable_t::read_series_range_arrow",
+        "aliases": ["supportsRangedRead", "TimeRange"]
+      },
+      "PlotViewHostService": {
+        "declaration": "pj.plot_view.v1",
+        "aliases": ["PlotViewHostView", "plotViewHost", "listenToView", "stopListeningToView"]
+      },
+      "describeView": "PJ_plot_view_host_vtable_t::describe_view",
+      "getViewVisibleRange": "PJ_plot_view_host_vtable_t::get_view_visible_range",
+      "setViewListener": "PJ_plot_view_host_vtable_t::set_view_listener",
+      "PlotViewControlHostService": {
+        "declaration": "pj.plot_view_control.v1",
+        "aliases": ["PlotViewControlHostView", "plotViewControlHost"]
+      },
+      "addViewCurve": "PJ_plot_view_control_host_vtable_t::add_view_curve",
+      "replaceViewCurve": "PJ_plot_view_control_host_vtable_t::replace_view_curve",
+      "beginViewEdit": "PJ_plot_view_control_host_vtable_t::begin_view_edit",
+      "endViewEdit": "PJ_plot_view_control_host_vtable_t::end_view_edit"
     }
   },
   "baseline": [

@@ -14,6 +14,7 @@
 #include <memory>
 #include <pj_base/expected.hpp>
 #include <pj_base/sdk/data_source_host_views.hpp>
+#include <pj_base/sdk/plugin_data_api.hpp>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -112,6 +113,30 @@ class ToolboxHandle {
     }
     PJ_string_view_t sv{id.data(), id.size()};
     return vt_->get_plugin_extension(ctx_, sv);
+  }
+
+  /// Whether the plugin implements on_view_action (tail slot, SDK 1.3.0).
+  [[nodiscard]] bool supportsViewActions() const {
+    return valid() && PJ_HAS_TAIL_SLOT(PJ_toolbox_vtable_t, vt_, on_view_action);
+  }
+
+  /// Deliver a view action the user chose. The caller has already created or
+  /// raised the instance and checked that the manifest declares @p action_id.
+  [[nodiscard]] Status onViewAction(std::string_view action_id, const PJ_view_invocation_t& invocation) {
+    if (!supportsViewActions()) {
+      return unexpected("toolbox does not implement on_view_action (built against an SDK older than 1.3.0)");
+    }
+    PJ_error_t err{};
+    if (!vt_->on_view_action(ctx_, PJ_string_view_t{action_id.data(), action_id.size()}, &invocation, &err)) {
+      return unexpected(errorToString(err));
+    }
+    return okStatus();
+  }
+
+  /// Convenience overload: builds the C invocation from @p invocation.
+  [[nodiscard]] Status onViewAction(std::string_view action_id, const sdk::ViewInvocation& invocation) {
+    const sdk::ViewInvocationAbi raw(invocation);
+    return onViewAction(action_id, *raw.get());
   }
 
   [[nodiscard]] const PJ_toolbox_vtable_t* vtable() const {

@@ -3,6 +3,32 @@
 All notable changes to `plotjuggler_sdk` are recorded here. Versioning policy is in
 [`CLAUDE.md`](./CLAUDE.md) → "Release Versioning".
 
+## [1.3.0] — Unreleased
+
+Host contract: extended: pj.plot_view.v1, pj.plot_view_control.v1, PJ_toolbox_host_vtable_t::read_series_range_arrow
+(floor 1.3.0). All three are runtime-negotiated: a toolbox that uses them keeps its `min_sdk_required` and checks
+`plotViewHost()` / `plotViewControlHost()` / `supportsRangedRead()`. A toolbox whose manifest sets
+`"toolbox_menu": false` raises `min_sdk_required` to 1.3.0, because an older host would list no way to open it.
+
+View actions: a toolbox declares context-menu entries on the user's plots and curves in its manifest (`view_actions`),
+and the user's click grants it the clicked view at the level the entry declares (`none`, `read`, `control`).
+
+- Manifest: `view_actions[]` and top-level `toolbox_menu`, decoded into `PluginDescriptor::view_actions` /
+  `toolbox_menu` (`ViewActionDescriptor`). Unknown `targets`, `when` and `context` values are ignored; an entry whose
+  targets are all unknown, or whose `access`, `instance` or `presentation` is unknown, is left out and reported in
+  `PluginDescriptor::manifest_warnings`.
+- Toolbox vtable tail slot `on_view_action` with `PJ_view_invocation_t` (the clicked curve, the view's curves, the
+  visible range and its per-curve absolute windows, the cursor time), and `ToolboxPluginBase::onViewAction()` with the
+  owned `sdk::ViewInvocation`. The vtable grows from 88 to 96 bytes. `ToolboxHandle::onViewAction()` calls it.
+- `pj.plot_view.v1` (`PlotViewHostView`: `describe()`, `visibleRange()`, `setListener()`) with coalesced events, and
+  `ToolboxPluginBase::listenToView()` / `onViewEvents()`.
+- `pj.plot_view_control.v1` (`PlotViewControlHostView`: `addCurve()`, `replaceCurve()`, `beginEdit()` / `endEdit()`
+  for one undo step).
+- `PJ::PlotViewHostBridge` (`pj_plugins/host/plot_view_host_bridge.hpp`) serves both services from host callbacks and
+  enforces the grants, edit pairing and event coalescing.
+- `PJ_toolbox_host_vtable_t::read_series_range_arrow` and `ToolboxHostView::readSeries(field, sdk::TimeRange)`: read
+  only a time window of a series. The toolbox host vtable grows from 144 to 152 bytes.
+
 ## [1.2.0]
 
 Host contract: extended: PJ_source_write_host_vtable_t::set_field_metadata, PJ_source_write_host_vtable_t::set_topic_metadata,

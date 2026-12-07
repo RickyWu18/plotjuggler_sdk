@@ -799,6 +799,17 @@ typedef struct PJ_toolbox_host_vtable_t {
    * @since 1.2.0 */
   bool (*get_topic_metadata)(void* ctx, PJ_topic_handle_t topic, PJ_string_view_t* out_json, PJ_error_t* out_error)
       PJ_NOEXCEPT;
+
+  /* [stream-thread] read_series_arrow restricted to the samples whose absolute
+   * timestamp lies in [t0_ns, t1_ns]. Both edges are inclusive. INT64_MIN as
+   * t0_ns and INT64_MAX as t1_ns mean "unbounded" on that side. If t0_ns > t1_ns
+   * the host swaps them. Same output layout and ownership as read_series_arrow;
+   * a window holding no sample is success with a zero-length array.
+   * ABI-APPENDED slot: gate via struct_size before calling.
+   * @since 1.3.0 */
+  bool (*read_series_range_arrow)(
+      void* ctx, PJ_field_handle_t field, int64_t t0_ns, int64_t t1_ns, struct ArrowSchema* out_schema,
+      struct ArrowArray* out_array, PJ_error_t* out_error) PJ_NOEXCEPT;
 } PJ_toolbox_host_vtable_t;
 
 typedef struct {
@@ -1827,6 +1838,252 @@ typedef struct {
   void* ctx;
   const PJ_plot_tab_host_vtable_t* vtable;
 } PJ_plot_tab_host_t;
+
+/* ==========================================================================
+ * View actions (@since 1.3.0)
+ *
+ * A toolbox declares context-menu entries on the user's views in its manifest
+ * ("view_actions"). When the user chooses one, the host calls the toolbox's
+ * on_view_action tail slot (toolbox_protocol.h) with a PJ_view_invocation_t.
+ * The user's click grants access to the clicked view, at the level the entry
+ * declared:
+ *   - "none":    the invocation snapshot only; `view` is 0.
+ *   - "read":    a PJ_view_handle_t valid until the view closes, usable with
+ *                "pj.plot_view.v1".
+ *   - "control": "read" plus "pj.plot_view_control.v1".
+ * Ownership comes from the binding: the host derives which handles a binding
+ * holds from `ctx`, and rejects a handle it did not grant to this binding
+ * exactly like an unknown one (PJ_ERROR_CODE_REJECTED). After the view closes
+ * every call with its handle fails the same way.
+ * ========================================================================== */
+
+/* ABI-FROZEN: layout permanent; changes = ABI break. id 0 = no view. Ids are
+ * never reused within a host process. */
+typedef struct {
+  uint64_t id;
+} PJ_view_handle_t;
+
+/* Where a view action was invoked. Matches the manifest "targets" values. */
+typedef enum {
+  PJ_VIEW_TARGET_PLOT_TIMESERIES = 1,      /* "plot.timeseries" */
+  PJ_VIEW_TARGET_PLOT_XY = 2,              /* "plot.xy" */
+  PJ_VIEW_TARGET_CURVE_TIMESERIES = 3,     /* "curve.timeseries": a curve or its legend item */
+  PJ_VIEW_TARGET_CURVE_XY = 4,             /* "curve.xy" */
+  PJ_VIEW_TARGET_FORCE_INT32 = 0x7FFFFFFF, /* pin 4-byte width; not a target */
+} PJ_view_target_t;
+
+typedef enum {
+  PJ_VIEW_KIND_TIMESERIES = 1,
+  PJ_VIEW_KIND_XY = 2,
+  PJ_VIEW_KIND_FORCE_INT32 = 0x7FFFFFFF, /* pin 4-byte width; not a kind */
+} PJ_view_kind_t;
+
+/* PJ_view_curve_t::flags bits. Readers ignore unknown bits. */
+#define PJ_VIEW_CURVE_HIDDEN (1u << 0) /* the user hid the curve; it is not drawn */
+/* An XY view reports each curve as two consecutive entries: its X series
+ * (PJ_VIEW_CURVE_XY_X) followed by its Y series (PJ_VIEW_CURVE_XY_Y). */
+#define PJ_VIEW_CURVE_XY_X (1u << 1)
+#define PJ_VIEW_CURVE_XY_Y (1u << 2)
+
+/* One series drawn in a view.
+ * ABI-FROZEN: travels in arrays, so it has no struct_size and grows only
+ * through a new slot or a new invocation field.
+ *
+ * `field_handle` is usable with the toolbox write host's read_series_arrow /
+ * read_series_range_arrow; {0,0} when the series is not in the scalar catalog.
+ * `dataset` is the source name pj.plot_tabs.v1 and pj.plot_view_control.v1
+ * accept as `dataset_source`; empty (and `source.id` 0) for a series that
+ * belongs to no dataset. `qualified_name` is "dataset:topic/field", the form
+ * pj.data_processors.v1 accepts. `color_argb` is 0xAARRGGBB, 0 = unknown. Every
+ * string is borrowed; see the producer for its lifetime. */
+typedef struct {
+  PJ_data_source_handle_t source;
+  uint32_t flags; /* PJ_VIEW_CURVE_* bits */
+  PJ_field_handle_t field_handle;
+  uint32_t color_argb;
+  uint32_t reserved; /* 0; keeps the layout free of implicit padding */
+  PJ_string_view_t topic;
+  PJ_string_view_t field;
+  PJ_string_view_t dataset;
+  PJ_string_view_t qualified_name;
+} PJ_view_curve_t;
+
+/* An absolute time window, nanoseconds, both edges inclusive.
+ * ABI-FROZEN: travels in arrays. */
+typedef struct {
+  int64_t t0_ns;
+  int64_t t1_ns;
+} PJ_time_window_ns_t;
+
+/* What the host passes to on_view_action. Every pointer is valid only during
+ * that call: copy what you keep.
+ * ABI-APPENDABLE: struct_size first; a reader ignores fields beyond
+ * struct_size, and a writer sets struct_size = sizeof. */
+typedef struct {
+  uint32_t struct_size;
+  PJ_view_target_t target;
+  PJ_view_handle_t view; /* nonzero only for access "read" or "control" */
+  /* context "curve": the clicked curve; NULL when none was clicked or the
+   * context was not requested. For an XY curve it is the Y entry. */
+  const PJ_view_curve_t* curve;
+  /* context "curves": the view's curves at the click (NULL when not requested). */
+  const PJ_view_curve_t* curves;
+  uint64_t curve_count;
+  /* context "visible_range", time-series views only. */
+  bool has_visible_range;
+  double visible_t0_s; /* display-axis seconds, as pj.playback.v1 speaks */
+  double visible_t1_s;
+  /* context "visible_range" together with "curves": the same window in
+   * absolute time for each entry of `curves`, through that curve's own dataset
+   * offset; curve_count entries, NULL otherwise. */
+  const PJ_time_window_ns_t* curve_windows;
+  /* context "cursor_time" */
+  bool has_cursor_time;
+  double cursor_time_s; /* display-axis seconds */
+} PJ_view_invocation_t;
+
+/* Events of "pj.plot_view.v1", a bitmask. Readers ignore unknown bits. */
+#define PJ_VIEW_EVENT_CURVES_CHANGED (1u << 0)
+#define PJ_VIEW_EVENT_RANGE_CHANGED (1u << 1) /* sent after the axis has settled */
+#define PJ_VIEW_EVENT_TIME_OFFSET_CHANGED (1u << 2)
+#define PJ_VIEW_EVENT_DATA_APPENDED (1u << 3) /* only for topics the view draws */
+#define PJ_VIEW_EVENT_TITLE_CHANGED (1u << 4)
+#define PJ_VIEW_EVENT_CLOSING (1u << 5)
+
+/* A plugin's event callback. ABI-FROZEN: layout permanent.
+ * `on_view_events` runs on the main thread with the OR of every event kind
+ * that happened to `view` since the previous call: the host coalesces, so a
+ * plugin receives at most one call per view per host tick. Delivery is
+ * guaranteed (unlike the toolbox's advisory on_data_changed). The handle is
+ * valid during the call, so the callback may query the view.
+ * PJ_VIEW_EVENT_CLOSING arrives alone, after any pending events, and is the
+ * last call for that handle: once it returns the handle is invalid and the
+ * listener is dropped. */
+typedef struct {
+  void* user;
+  void (*on_view_events)(void* user, PJ_view_handle_t view, uint32_t events) PJ_NOEXCEPT;
+} PJ_view_listener_t;
+
+/* What describe_view returns. The caller sets struct_size; the host writes
+ * only the fields that fit in it. Strings and the `curves` array are
+ * host-owned and valid until the next call on this vtable, or the return to
+ * the host's event loop, whichever comes first.
+ * ABI-APPENDABLE: new fields go at the tail. */
+typedef struct {
+  uint32_t struct_size;
+  PJ_view_kind_t kind;
+  PJ_string_view_t title;
+  const PJ_view_curve_t* curves;
+  uint64_t curve_count;
+} PJ_view_description_t;
+
+/* What get_view_visible_range returns. Same struct_size and lifetime rules as
+ * PJ_view_description_t. `curve_windows` has one entry per entry of
+ * describe_view's `curves`, in the same order: two calls made inside one
+ * plugin call see the same curves.
+ * ABI-APPENDABLE: new fields go at the tail. */
+typedef struct {
+  uint32_t struct_size;
+  double t0_s; /* display-axis seconds */
+  double t1_s;
+  const PJ_time_window_ns_t* curve_windows;
+  uint64_t curve_count;
+} PJ_view_visible_range_t;
+
+/**
+ * Plot view host service ("pj.plot_view.v1", protocol_version 1).
+ *
+ * Reads a user's view the plugin was granted with access "read" or "control"
+ * (see "View actions" above). Every slot fails with PJ_ERROR_CODE_REJECTED for
+ * a handle this binding does not hold. All slots are [main-thread].
+ * ABI-APPENDABLE: new slots may be added at the tail; struct_size gates read.
+ *
+ * @since 1.3.0
+ */
+#define PJ_PLOT_VIEW_HOST_SERVICE_V1 "pj.plot_view.v1"
+
+typedef struct PJ_plot_view_host_vtable_t {
+  uint32_t protocol_version; /* = 1 */
+  uint32_t struct_size;      /* = sizeof(PJ_plot_view_host_vtable_t) */
+
+  /* [main-thread] Describe the view: kind, title and curves, in draw order.
+   * See PJ_view_description_t for the output rules. */
+  bool (*describe_view)(void* ctx, PJ_view_handle_t view, PJ_view_description_t* out, PJ_error_t* out_error)
+      PJ_NOEXCEPT;
+
+  /* [main-thread] The visible X range in display-axis seconds, and for each
+   * curve the same window in absolute nanoseconds through that curve's own
+   * dataset offset. An XY view has no time axis: the call fails with
+   * PJ_ERROR_CODE_REJECTED. */
+  bool (*get_view_visible_range)(void* ctx, PJ_view_handle_t view, PJ_view_visible_range_t* out, PJ_error_t* out_error)
+      PJ_NOEXCEPT;
+
+  /* [main-thread] Register the listener for this view's events, replacing the
+   * previous one. A listener whose on_view_events is NULL removes it. The host
+   * copies the struct; `user` must stay valid until CLOSING has been delivered
+   * or the listener is removed. */
+  bool (*set_view_listener)(void* ctx, PJ_view_handle_t view, PJ_view_listener_t listener, PJ_error_t* out_error)
+      PJ_NOEXCEPT;
+} PJ_plot_view_host_vtable_t;
+
+typedef struct {
+  void* ctx;
+  const PJ_plot_view_host_vtable_t* vtable;
+} PJ_plot_view_host_t;
+
+/* A series named by its parts, as pj.plot_tabs.v1's add_curve names it. An
+ * empty `dataset_source` means the topic/field must be unique across loaded
+ * datasets. Strings are borrowed for the duration of the call.
+ * ABI-FROZEN: layout permanent. */
+typedef struct {
+  PJ_string_view_t topic;
+  PJ_string_view_t field;
+  PJ_string_view_t dataset_source;
+} PJ_view_series_ref_t;
+
+/**
+ * Plot view control host service ("pj.plot_view_control.v1", protocol_version 1).
+ *
+ * Changes a user's view the plugin was granted with access "control". Same
+ * handle rules as "pj.plot_view.v1". All slots are [main-thread].
+ * ABI-APPENDABLE: new slots may be added at the tail; struct_size gates read.
+ *
+ * @since 1.3.0
+ */
+#define PJ_PLOT_VIEW_CONTROL_HOST_SERVICE_V1 "pj.plot_view_control.v1"
+
+typedef struct PJ_plot_view_control_host_vtable_t {
+  uint32_t protocol_version; /* = 1 */
+  uint32_t struct_size;      /* = sizeof(PJ_plot_view_control_host_vtable_t) */
+
+  /* [main-thread] Add a curve to the view. Name resolution follows
+   * pj.plot_tabs.v1's add_curve: an ambiguous name is refused with the
+   * qualified candidates. Adding a curve already present is not an error. */
+  bool (*add_view_curve)(void* ctx, PJ_view_handle_t view, const PJ_view_series_ref_t* series, PJ_error_t* out_error)
+      PJ_NOEXCEPT;
+
+  /* [main-thread] Replace the curve `old_series` with `new_series`, keeping its
+   * colour, style and marker visibility. A curve that is not in the view is an
+   * error. */
+  bool (*replace_view_curve)(
+      void* ctx, PJ_view_handle_t view, const PJ_view_series_ref_t* old_series, const PJ_view_series_ref_t* new_series,
+      PJ_error_t* out_error) PJ_NOEXCEPT;
+
+  /* [main-thread] Open an edit: every change until end_view_edit becomes ONE
+   * undo step. Edits do not nest: begin_view_edit on a view with an open edit
+   * is an error. The host ends an edit still open when the view closes or the
+   * plugin instance is destroyed. */
+  bool (*begin_view_edit)(void* ctx, PJ_view_handle_t view, PJ_error_t* out_error) PJ_NOEXCEPT;
+
+  /* [main-thread] Close the edit opened by begin_view_edit. Without an open
+   * edit it is an error. */
+  bool (*end_view_edit)(void* ctx, PJ_view_handle_t view, PJ_error_t* out_error) PJ_NOEXCEPT;
+} PJ_plot_view_control_host_vtable_t;
+
+typedef struct {
+  void* ctx;
+  const PJ_plot_view_control_host_vtable_t* vtable;
+} PJ_plot_view_control_host_t;
 
 /**
  * MCP endpoint host service ("pj.mcp_endpoint.v1", protocol_version 1).

@@ -201,6 +201,18 @@ typedef struct PJ_toolbox_vtable_t {
    * Tail slots beyond here are OPTIONAL. Host reads MUST check both
    * struct_size and slot-nullability via PJ_HAS_TAIL_SLOT.
    * ==================================================================== */
+
+  /** [main-thread] The user chose one of this plugin's manifest view actions
+   *  ("view_actions"). Called after the host has created or raised the
+   *  instance and built its dialog. `action_id` is the entry's "id".
+   *  `invocation` and everything it points to are valid only during the call
+   *  (see PJ_view_invocation_t in plugin_data_api.h). Returns false with
+   *  out_error populated when the plugin cannot handle it; the host reports
+   *  the error and keeps the instance. A host never calls it for an id the
+   *  manifest does not declare. Gate with PJ_HAS_TAIL_SLOT.
+   *  @since 1.3.0 */
+  bool (*on_view_action)(
+      void* ctx, PJ_string_view_t action_id, const PJ_view_invocation_t* invocation, PJ_error_t* out_error) PJ_NOEXCEPT;
 } PJ_toolbox_vtable_t;
 /* The vtable above is ABI-APPENDABLE: new slots may be added at the tail;
  * host reads guard with PJ_HAS_TAIL_SLOT. See PJ_TOOLBOX_MIN_VTABLE_SIZE. */

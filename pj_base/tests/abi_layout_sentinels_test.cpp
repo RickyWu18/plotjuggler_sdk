@@ -127,7 +127,8 @@ static_assert(offsetof(PJ_toolbox_vtable_t, struct_size) == 4, "v4 prefix pinned
 static_assert(offsetof(PJ_toolbox_vtable_t, bind) == 40, "v4 bind slot pinned");
 static_assert(offsetof(PJ_toolbox_vtable_t, on_data_changed) == 72, "v4 on_data_changed slot pinned");
 static_assert(offsetof(PJ_toolbox_vtable_t, get_plugin_extension) == 80, "v4 last baseline slot pinned");
-static_assert(sizeof(PJ_toolbox_vtable_t) == 88, "Toolbox vtable size (update deliberately on append)");
+static_assert(offsetof(PJ_toolbox_vtable_t, on_view_action) == 88, "on_view_action tail slot pinned (1.3.0)");
+static_assert(sizeof(PJ_toolbox_vtable_t) == 96, "Toolbox vtable size (update deliberately on append)");
 static_assert(PJ_TOOLBOX_MIN_VTABLE_SIZE == 88, "MIN vtable size is pinned at v4.0 — NEVER INCREASE");
 static_assert(PJ_TOOLBOX_MIN_VTABLE_SIZE <= sizeof(PJ_toolbox_vtable_t), "MIN must never exceed current");
 
@@ -299,7 +300,55 @@ static_assert(
     offsetof(PJ_toolbox_host_vtable_t, get_field_metadata) == 128, "toolbox host field-metadata read slot pinned");
 static_assert(
     offsetof(PJ_toolbox_host_vtable_t, get_topic_metadata) == 136, "toolbox host topic-metadata read slot pinned");
-static_assert(sizeof(PJ_toolbox_host_vtable_t) == 144, "Toolbox host size (update deliberately on append)");
+static_assert(
+    offsetof(PJ_toolbox_host_vtable_t, read_series_range_arrow) == 144, "toolbox host ranged-read tail slot pinned");
+static_assert(sizeof(PJ_toolbox_host_vtable_t) == 152, "Toolbox host size (update deliberately on append)");
+
+// --- View actions (introduced 1.3.0) ------------------------------------------
+// PJ_view_curve_t and PJ_time_window_ns_t travel in arrays (ABI-FROZEN); the
+// invocation, description and visible-range structs grow under struct_size.
+static_assert(sizeof(PJ_view_handle_t) == 8, "PJ_view_handle_t pinned");
+static_assert(sizeof(PJ_view_target_t) == 4, "PJ_view_target_t width pinned");
+static_assert(sizeof(PJ_view_kind_t) == 4, "PJ_view_kind_t width pinned");
+static_assert(offsetof(PJ_view_curve_t, source) == 0, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, flags) == 4, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, field_handle) == 8, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, color_argb) == 16, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, reserved) == 20, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, topic) == 24, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, field) == 40, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, dataset) == 56, "PJ_view_curve_t layout pinned");
+static_assert(offsetof(PJ_view_curve_t, qualified_name) == 72, "PJ_view_curve_t layout pinned");
+static_assert(sizeof(PJ_view_curve_t) == 88, "PJ_view_curve_t size pinned (array stride)");
+static_assert(sizeof(PJ_time_window_ns_t) == 16, "PJ_time_window_ns_t size pinned (array stride)");
+static_assert(offsetof(PJ_view_invocation_t, target) == 4, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, view) == 8, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, curve) == 16, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, curves) == 24, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, curve_count) == 32, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, has_visible_range) == 40, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, visible_t0_s) == 48, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, visible_t1_s) == 56, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, curve_windows) == 64, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, has_cursor_time) == 72, "PJ_view_invocation_t layout pinned");
+static_assert(offsetof(PJ_view_invocation_t, cursor_time_s) == 80, "PJ_view_invocation_t layout pinned");
+static_assert(sizeof(PJ_view_invocation_t) == 88, "PJ_view_invocation_t size (update deliberately on append)");
+static_assert(sizeof(PJ_view_listener_t) == 16, "PJ_view_listener_t pinned");
+static_assert(sizeof(PJ_view_series_ref_t) == 48, "PJ_view_series_ref_t pinned");
+static_assert(offsetof(PJ_view_description_t, kind) == 4, "PJ_view_description_t layout pinned");
+static_assert(offsetof(PJ_view_description_t, title) == 8, "PJ_view_description_t layout pinned");
+static_assert(offsetof(PJ_view_description_t, curves) == 24, "PJ_view_description_t layout pinned");
+static_assert(offsetof(PJ_view_description_t, curve_count) == 32, "PJ_view_description_t layout pinned");
+static_assert(offsetof(PJ_view_visible_range_t, t0_s) == 8, "PJ_view_visible_range_t layout pinned");
+static_assert(offsetof(PJ_view_visible_range_t, curve_windows) == 24, "PJ_view_visible_range_t layout pinned");
+static_assert(offsetof(PJ_view_visible_range_t, curve_count) == 32, "PJ_view_visible_range_t layout pinned");
+static_assert(offsetof(PJ_plot_view_host_vtable_t, describe_view) == 8, "plot view host v1 slots pinned");
+static_assert(offsetof(PJ_plot_view_host_vtable_t, set_view_listener) == 24, "plot view host v1 slots pinned");
+static_assert(sizeof(PJ_plot_view_host_vtable_t) == 32, "plot view host size (update deliberately on append)");
+static_assert(offsetof(PJ_plot_view_control_host_vtable_t, add_view_curve) == 8, "plot view control v1 slots pinned");
+static_assert(offsetof(PJ_plot_view_control_host_vtable_t, end_view_edit) == 32, "plot view control v1 slots pinned");
+static_assert(
+    sizeof(PJ_plot_view_control_host_vtable_t) == 40, "plot view control host size (update deliberately on append)");
 
 // --- Catalog snapshot v2 (introduced 0.38.0) ----------------------------------
 // The object-topic info is a fixed-stride array element; the snapshot grows only by

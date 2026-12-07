@@ -87,6 +87,14 @@ Status ToolboxPluginBase::bind(sdk::ServiceRegistry services) {
     object_read_host_view_ = *obj;
   }
 
+  // View services are optional: only hosts with plots serve them.
+  if (auto view = services.get<sdk::PlotViewHostService>()) {
+    plot_view_host_view_ = *view;
+  }
+  if (auto control = services.get<sdk::PlotViewControlHostService>()) {
+    plot_view_control_host_view_ = *control;
+  }
+
   service_registry_ = services;
   return okStatus();
 }
