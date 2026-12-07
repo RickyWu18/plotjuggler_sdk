@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -264,6 +265,197 @@ Expected<std::vector<WidgetTypeDescriptor>> readWidgetTypes(const nlohmann::json
   return widgets;
 }
 
+// --- view_actions ------------------------------------------------------------
+
+template <class Enum>
+struct Vocabulary {
+  std::string_view word;
+  Enum value;
+};
+
+constexpr std::array<Vocabulary<sdk::ViewTarget>, 4> kViewTargets{{
+    {"plot.timeseries", sdk::ViewTarget::kPlotTimeseries},
+    {"plot.xy", sdk::ViewTarget::kPlotXy},
+    {"curve.timeseries", sdk::ViewTarget::kCurveTimeseries},
+    {"curve.xy", sdk::ViewTarget::kCurveXy},
+}};
+constexpr std::array<Vocabulary<ViewActionCondition>, 5> kViewConditions{{
+    {"has_curves", ViewActionCondition::kHasCurves},
+    {"has_visible_curves", ViewActionCondition::kHasVisibleCurves},
+    {"has_numeric_curve", ViewActionCondition::kHasNumericCurve},
+    {"is_streaming", ViewActionCondition::kIsStreaming},
+    {"not_streaming", ViewActionCondition::kNotStreaming},
+}};
+constexpr std::array<Vocabulary<ViewContextItem>, 4> kViewContext{{
+    {"curve", ViewContextItem::kCurve},
+    {"curves", ViewContextItem::kCurves},
+    {"visible_range", ViewContextItem::kVisibleRange},
+    {"cursor_time", ViewContextItem::kCursorTime},
+}};
+constexpr std::array<Vocabulary<ViewActionGroup>, 4> kViewGroups{{
+    {"analyze", ViewActionGroup::kAnalyze},
+    {"transform", ViewActionGroup::kTransform},
+    {"annotate", ViewActionGroup::kAnnotate},
+    {"export", ViewActionGroup::kExport},
+}};
+constexpr std::array<Vocabulary<ViewAccess>, 3> kViewAccess{{
+    {"none", ViewAccess::kNone},
+    {"read", ViewAccess::kRead},
+    {"control", ViewAccess::kControl},
+}};
+constexpr std::array<Vocabulary<ViewActionInstance>, 2> kViewInstances{{
+    {"shared", ViewActionInstance::kShared},
+    {"per_target", ViewActionInstance::kPerTarget},
+}};
+constexpr std::array<Vocabulary<ViewActionPresentation>, 5> kViewPresentations{{
+    {"inherit", ViewActionPresentation::kInherit},
+    {"floating", ViewActionPresentation::kFloating},
+    {"takeover", ViewActionPresentation::kTakeover},
+    {"dock", ViewActionPresentation::kDock},
+    {"tab", ViewActionPresentation::kTab},
+}};
+
+template <class Enum, size_t N>
+std::optional<Enum> lookupWord(const std::array<Vocabulary<Enum>, N>& vocabulary, std::string_view word) {
+  for (const auto& entry : vocabulary) {
+    if (entry.word == word) {
+      return entry.value;
+    }
+  }
+  return std::nullopt;
+}
+
+// A list key of the closed vocabularies whose unknown words a host ignores
+// ("targets", "when", "context"). Absent = `fallback`.
+template <class Enum, size_t N>
+Expected<EnumSet<Enum>> readWordSet(
+    const nlohmann::json& entry, const char* key, const std::array<Vocabulary<Enum>, N>& vocabulary,
+    EnumSet<Enum> fallback, const std::string& action_id) {
+  const auto it = entry.find(key);
+  if (it == entry.end()) {
+    return fallback;
+  }
+  if (!it->is_array()) {
+    return unexpected(fmt::format("view action '{}': {} must be an array of strings", action_id, key));
+  }
+  EnumSet<Enum> set;
+  for (const auto& word : *it) {
+    if (!word.is_string()) {
+      return unexpected(fmt::format("view action '{}': {} contains a non-string value", action_id, key));
+    }
+    if (auto value = lookupWord(vocabulary, word.get<std::string>())) {
+      set.insert(*value);
+    }
+  }
+  return set;
+}
+
+// A scalar key of a closed vocabulary. Absent = `fallback`; an unknown word
+// yields nullopt so the caller decides between dropping and defaulting.
+template <class Enum, size_t N>
+Expected<std::optional<Enum>> readWord(
+    const nlohmann::json& entry, const char* key, const std::array<Vocabulary<Enum>, N>& vocabulary, Enum fallback,
+    const std::string& action_id) {
+  const auto it = entry.find(key);
+  if (it == entry.end()) {
+    return std::optional<Enum>(fallback);
+  }
+  if (!it->is_string()) {
+    return unexpected(fmt::format("view action '{}': {} must be a string", action_id, key));
+  }
+  return lookupWord(vocabulary, it->get<std::string>());
+}
+
+// `view_actions` of a Toolbox plugin. A malformed entry (wrong JSON types, a
+// missing id or label, a repeated id) rejects the manifest like any other
+// typed key. Forward compatibility follows the RFC: unknown targets / when /
+// context words are ignored; an entry left with no known target, or carrying
+// an unknown access / instance / presentation, is left out with a warning,
+// because this host cannot honour it; an unknown group falls back to analyze.
+Expected<std::vector<ViewActionDescriptor>> readViewActions(
+    const nlohmann::json& j, std::vector<std::string>& warnings) {
+  std::vector<ViewActionDescriptor> actions;
+  const auto it = j.find("view_actions");
+  if (it == j.end()) {
+    return actions;
+  }
+  if (!it->is_array()) {
+    return unexpected("plugin embedded manifest key must be an array of objects: view_actions");
+  }
+  std::set<std::string> seen_ids;
+  for (const auto& entry : *it) {
+    if (!entry.is_object()) {
+      return unexpected("plugin embedded manifest view_actions entries must be objects");
+    }
+    auto id = readString(entry, "id", true);
+    auto label = readString(entry, "label", true);
+    auto icon = readString(entry, "icon", false);
+    if (!id || !label || !icon) {
+      return unexpected(
+          "plugin embedded manifest view_actions: " + (!id      ? id.error()
+                                                       : !label ? label.error()
+                                                                : icon.error()));
+    }
+    if (!seen_ids.insert(*id).second) {
+      return unexpected(fmt::format("plugin embedded manifest declares view action twice: {}", *id));
+    }
+
+    ViewActionDescriptor action;
+    action.id = std::move(*id);
+    action.label = std::move(*label);
+    action.icon = std::move(*icon);
+
+    if (entry.find("targets") == entry.end()) {
+      return unexpected(fmt::format("view action '{}': missing required targets", action.id));
+    }
+    auto targets = readWordSet(entry, "targets", kViewTargets, {}, action.id);
+    auto when = readWordSet(entry, "when", kViewConditions, {}, action.id);
+    auto context = readWordSet(entry, "context", kViewContext, {ViewContextItem::kCurves}, action.id);
+    if (!targets || !when || !context) {
+      return unexpected(!targets ? targets.error() : !when ? when.error() : context.error());
+    }
+    auto group = readWord(entry, "group", kViewGroups, ViewActionGroup::kAnalyze, action.id);
+    auto access = readWord(entry, "access", kViewAccess, ViewAccess::kNone, action.id);
+    auto instance = readWord(entry, "instance", kViewInstances, ViewActionInstance::kShared, action.id);
+    auto presentation =
+        readWord(entry, "presentation", kViewPresentations, ViewActionPresentation::kInherit, action.id);
+    if (!group || !access || !instance || !presentation) {
+      return unexpected(
+          !group      ? group.error()
+          : !access   ? access.error()
+          : !instance ? instance.error()
+                      : presentation.error());
+    }
+
+    if (targets->empty()) {
+      warnings.push_back(fmt::format("view action '{}' left out: none of its targets is known", action.id));
+      continue;
+    }
+    if (!access->has_value() || !instance->has_value() || !presentation->has_value()) {
+      const char* key = !access->has_value() ? "access" : !instance->has_value() ? "instance" : "presentation";
+      warnings.push_back(
+          fmt::format("view action '{}' left out: unknown {} \"{}\"", action.id, key, entry[key].get<std::string>()));
+      continue;
+    }
+    if (!group->has_value()) {
+      warnings.push_back(
+          fmt::format(
+              "view action '{}': unknown group \"{}\", shown under analyze", action.id,
+              entry["group"].get<std::string>()));
+    }
+
+    action.targets = *targets;
+    action.when = *when;
+    action.context = *context;
+    action.group = group->value_or(ViewActionGroup::kAnalyze);
+    action.access = **access;
+    action.instance = **instance;
+    action.presentation = **presentation;
+    actions.push_back(std::move(action));
+  }
+  return actions;
+}
+
 }  // namespace
 
 Expected<PluginDescriptor> decodeManifest(
@@ -379,6 +571,23 @@ Expected<PluginDescriptor> decodeManifest(
       return unexpected(widgets.error());
     }
     d.widgets = std::move(*widgets);
+  }
+
+  if (family == PluginFamily::kToolbox) {
+    if (const auto menu = j.find("toolbox_menu"); menu != j.end()) {
+      if (!menu->is_boolean()) {
+        return unexpected("plugin embedded manifest key must be a boolean: toolbox_menu");
+      }
+      d.toolbox_menu = menu->get<bool>();
+    }
+    auto view_actions = readViewActions(j, d.manifest_warnings);
+    if (!view_actions) {
+      return unexpected(view_actions.error());
+    }
+    d.view_actions = std::move(*view_actions);
+    if (!d.toolbox_menu && d.view_actions.empty()) {
+      d.manifest_warnings.emplace_back("toolbox_menu is false and no view action is usable: the plugin is unreachable");
+    }
   }
 
   return d;

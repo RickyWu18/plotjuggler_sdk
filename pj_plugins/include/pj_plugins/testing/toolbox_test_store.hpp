@@ -157,8 +157,20 @@ class ToolboxTestStore {
         .set_topic_metadata = &ToolboxTestStore::trampolineSetTopicMetadata,
         .get_field_metadata = &ToolboxTestStore::trampolineGetFieldMetadata,
         .get_topic_metadata = &ToolboxTestStore::trampolineGetTopicMetadata,
+        .read_series_range_arrow = &ToolboxTestStore::trampolineReadSeriesRangeArrow,
     };
     return PJ_toolbox_host_t{.ctx = this, .vtable = &vtable};
+  }
+
+  /// Ranged-read call arguments, as the plugin passed them (edges not yet swapped).
+  struct RangedRead {
+    PJ_field_handle_t field;
+    int64_t t0_ns;
+    int64_t t1_ns;
+  };
+
+  [[nodiscard]] const std::vector<RangedRead>& rangedReads() const noexcept {
+    return ranged_reads_;
   }
 
   [[nodiscard]] PJ_toolbox_runtime_host_t makeRuntimeHost() noexcept {
@@ -556,6 +568,34 @@ class ToolboxTestStore {
     return true;
   }
 
+  // The contract's window rules: inclusive edges, INT64_MIN / INT64_MAX are
+  // unbounded by construction, reversed edges are swapped. An empty window is
+  // a zero-length series, not an error.
+  static bool trampolineReadSeriesRangeArrow(
+      void* ctx, PJ_field_handle_t h, int64_t t0_ns, int64_t t1_ns, ArrowSchema* out_schema, ArrowArray* out_array,
+      PJ_error_t* out_error) noexcept {
+    auto* self = static_cast<ToolboxTestStore*>(ctx);
+    self->ranged_reads_.push_back(RangedRead{h, t0_ns, t1_ns});
+    const FieldEntry* entry = self->findField(h);
+    if (entry == nullptr) {
+      ::PJ::sdk::fillError(out_error, PJ_ERROR_CODE_REJECTED, "toolbox_test_store", "unknown field handle");
+      return false;
+    }
+    if (t0_ns > t1_ns) {
+      std::swap(t0_ns, t1_ns);
+    }
+    std::vector<int64_t> ts;
+    std::vector<double> vals;
+    for (size_t i = 0; i < entry->timestamps.size() && i < entry->values.size(); ++i) {
+      if (entry->timestamps[i] >= t0_ns && entry->timestamps[i] <= t1_ns) {
+        ts.push_back(entry->timestamps[i]);
+        vals.push_back(entry->values[i]);
+      }
+    }
+    buildArrowSeries(ts, vals, out_schema, out_array);
+    return true;
+  }
+
   static uint64_t fieldKey(PJ_field_handle_t field) noexcept {
     return (static_cast<uint64_t>(field.topic.id) << 32) | field.id;
   }
@@ -641,6 +681,7 @@ class ToolboxTestStore {
   std::unordered_map<uint64_t, std::string> field_metadata_;  // keyed by fieldKey()
   std::unordered_map<uint32_t, std::string> topic_metadata_;
   std::string read_buffer_;  // what the last get_field_metadata / get_topic_metadata returned a view of
+  std::vector<RangedRead> ranged_reads_;
 };
 
 }  // namespace PJ::testing

@@ -637,6 +637,19 @@ target_link_libraries(toolbox_plugin_test PRIVATE
 )
 add_test(NAME toolbox_plugin_test COMMAND toolbox_plugin_test)
 
+# View actions: manifest decoding, the view services through PlotViewHostBridge
+# and FakePlotViewHost, the ranged read, and the mock toolbox end to end.
+add_executable(view_actions_test tests/view_actions_test.cpp)
+target_compile_definitions(view_actions_test PRIVATE
+  PJ_MOCK_TOOLBOX_PLUGIN_PATH="$<TARGET_FILE:mock_toolbox_plugin>"
+)
+target_compile_options(view_actions_test PRIVATE ${PJ_WARNING_FLAGS})
+target_link_libraries(view_actions_test PRIVATE
+  pj_toolbox_host pj_plugin_catalog pj_plugin_sdk GTest::gtest_main
+)
+add_dependencies(view_actions_test mock_toolbox_plugin)
+add_test(NAME view_actions_test COMMAND view_actions_test)
+
 # Static export macros need an explicit symbol token when the C++ class is
 # namespaced; compile and call every plugin family's named variant together.
 add_executable(static_namespaced_plugin_macros_test tests/static_namespaced_plugin_macros_test.cpp)
